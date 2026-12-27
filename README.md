@@ -1,236 +1,106 @@
 # AutoHeal
 
-AutoHeal watches your Playwright tests break, figures out why, and fixes them — automatically. It captures the live DOM, analyzes the failure, sends the context to an LLM, applies the fix as an AST patch, and re-runs the test to verify.
+[![CI](https://github.com/sedatoneer/AutoHeal/actions/workflows/ci.yml/badge.svg)](https://github.com/sedatoneer/AutoHeal/actions/workflows/ci.yml)
 
----
+A command-line tool that repairs broken Playwright tests with a language model. When a button is renamed or a test id changes, AutoHeal runs the failing test, shows the model what the page looked like when it broke, applies the suggested patch and runs the test again. A fix only counts if the test passes.
 
-## How It Works
+Works with OpenAI, Anthropic and Ollama.
 
-1. Run a failing Playwright test and capture the error, stack trace, and live DOM snapshot
-2. Assemble the full context — test code, error type, failed selector, DOM state, previous attempts
-3. Send to your LLM of choice (OpenAI, Anthropic, or Ollama)
-4. Apply the suggested fix using `ts-morph` AST manipulation
-5. Re-run the test; if it passes, commit the change. If not, retry up to `maxRetries` times.
+## What it will not do
 
----
+A model can make any test pass by deleting its assertions. AutoHeal compares the file before and after each patch and rejects the patch if it:
 
-## Installation
+- removes a test or an `expect` call
+- adds `skip`, `fixme`, `fail` or `only`
+- edits any file other than the failing test
+- does not parse
 
-```bash
-npm install -g autoheal
-```
+The reason for the rejection goes into the next prompt. If no attempt works, the original file is restored.
 
-Or use it locally inside a project:
+This does not catch everything. A model can still weaken an assertion, for example by changing the expected text, so read the diff before you merge it.
 
-```bash
-npm install --save-dev autoheal
-```
+## Install
 
-Requires Node.js 18 or later.
-
----
-
-## Quick Start
-
-**1. Initialize configuration**
-
-```bash
-autoheal config init
-```
-
-**2. Set your API key**
-
-```bash
-export OPENAI_API_KEY=sk-...
-# or
-export ANTHROPIC_API_KEY=sk-ant-...
-```
-
-**3. Run AutoHeal on a failing test**
-
-```bash
-autoheal heal tests/login.spec.ts
-```
-
-**4. Fix all failing tests at once**
-
-```bash
-autoheal heal --all
-```
-
----
-
-## CLI Reference
-
-| Command | Description |
-|---|---|
-| `autoheal heal <file>` | Heal a specific test file |
-| `autoheal heal --all` | Heal all currently failing tests |
-| `autoheal heal --dry-run` | Preview fixes without writing to disk |
-| `autoheal heal --max-retries <n>` | Override retry limit (default: 3) |
-| `autoheal heal --provider <name>` | Use a specific LLM provider for this run |
-| `autoheal heal --model <name>` | Use a specific model for this run |
-| `autoheal heal --json` | Write results to a JSON report file |
-| `autoheal heal -v` | Enable verbose debug output |
-| `autoheal analyze <file>` | Analyze errors without applying any fix |
-| `autoheal analyze --no-fix` | Analyze errors without calling LLM |
-| `autoheal config init` | Create `.autohealrc.json` in the current directory |
-| `autoheal config set <key> <val>` | Update a config value using dot notation |
-| `autoheal config show` | Print the resolved configuration |
-
----
-
-## Configuration
-
-AutoHeal reads configuration from `.autohealrc.json` in your project root, or any [cosmiconfig](https://github.com/cosmiconfig/cosmiconfig)-compatible location.
-
-```json
-{
-  "llm": {
-    "provider": "openai",
-    "model": "gpt-4o",
-    "maxTokens": 4096,
-    "temperature": 0.2
-  },
-  "playwright": {
-    "configPath": "./playwright.config.ts",
-    "timeout": 30000
-  },
-  "heal": {
-    "maxRetries": 3,
-    "commitOnSuccess": true,
-    "backupOriginal": true,
-    "dryRun": false
-  },
-  "dom": {
-    "maxDepth": 8,
-    "maxNodes": 500
-  },
-  "reporters": ["terminal"],
-  "outputDir": ".autoheal-cache"
-}
-```
-
-### Full Configuration Reference
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `llm.provider` | `openai` \| `anthropic` \| `ollama` | — | LLM backend |
-| `llm.model` | string | — | Model name (e.g. `gpt-4o`, `claude-opus-4-5`) |
-| `llm.apiKey` | string | env var | API key (prefer env vars) |
-| `llm.baseUrl` | string | provider default | Override endpoint URL |
-| `llm.maxTokens` | number | `4096` | Max tokens in LLM response |
-| `llm.temperature` | number | `0.2` | Sampling temperature |
-| `playwright.configPath` | string | `./playwright.config.ts` | Playwright config location |
-| `playwright.timeout` | number | `30000` | Test timeout in ms |
-| `heal.maxRetries` | number | `3` | Max LLM attempts before giving up |
-| `heal.commitOnSuccess` | boolean | `true` | Commit the fix automatically |
-| `heal.backupOriginal` | boolean | `true` | Keep `.autoheal.bak` during healing |
-| `heal.dryRun` | boolean | `false` | Analyze and plan without writing |
-| `dom.maxDepth` | number | `8` | Max DOM traversal depth |
-| `dom.maxNodes` | number | `500` | Max DOM nodes to include |
-| `dom.includeStyles` | boolean | `false` | Include style attributes |
-| `reporters` | array | `["terminal"]` | Active reporters |
-| `outputDir` | string | `.autoheal-cache` | JSON report output directory |
-
----
-
-## LLM Provider Setup
-
-### OpenAI
-
-```bash
-export OPENAI_API_KEY=sk-...
-```
-
-```json
-{ "llm": { "provider": "openai", "model": "gpt-4o" } }
-```
-
-Recommended models: `gpt-4o`, `gpt-4-turbo`
-
-### Anthropic
-
-```bash
-export ANTHROPIC_API_KEY=sk-ant-...
-```
-
-```json
-{ "llm": { "provider": "anthropic", "model": "claude-opus-4-5" } }
-```
-
-Recommended models: `claude-opus-4-5`, `claude-sonnet-4-5`
-
-### Ollama (local, no API key needed)
-
-```bash
-ollama pull llama3.1
-```
-
-```json
-{
-  "llm": {
-    "provider": "ollama",
-    "model": "llama3.1",
-    "baseUrl": "http://localhost:11434"
-  }
-}
-```
-
-Any model available via `ollama list` works. Larger models produce better fixes.
-
----
-
-## Environment Variables
-
-| Variable | Description |
-|---|---|
-| `OPENAI_API_KEY` | OpenAI API key |
-| `ANTHROPIC_API_KEY` | Anthropic API key |
-| `AUTOHEAL_MODEL` | Override model name at runtime |
-| `AUTOHEAL_DRY_RUN` | Set to `true` to enable dry-run mode |
-
----
-
-## How Fixes Are Applied
-
-AutoHeal does not use find-and-replace regex. It uses `ts-morph`, a TypeScript Compiler API wrapper, to:
-
-1. Parse the test file into an AST
-2. Locate the exact source range of `oldCode`
-3. Replace it with `newCode`
-4. Validate the result compiles without diagnostic errors
-5. Write the patched file to disk
-
-If the AST approach fails, it falls back to direct string replacement. If neither produces a valid change, the attempt is discarded and the retry loop continues with the accumulated failure context.
-
-Original files are always backed up as `<filename>.autoheal.bak` before any modification.
-
----
-
-## Contributing
-
-Contributions are welcome. Please open an issue before starting significant work.
-
-**Setup:**
+AutoHeal is not on npm. The `autoheal` package there is a different project.
 
 ```bash
 git clone https://github.com/sedatoneer/AutoHeal
 cd AutoHeal
-npm install
+npm ci
 npm run build
+npm link
 ```
 
-**Run lint:**
+It needs Node.js 22.12 or later.
+
+## Use
+
+In your own project:
 
 ```bash
+autoheal config init
+export ANTHROPIC_API_KEY=...   # or OPENAI_API_KEY
+
+autoheal heal tests/login.spec.ts --dry-run   # print the patch, write nothing
+autoheal heal tests/login.spec.ts             # patch, rerun, keep it if it passes
+autoheal heal --all                           # every failing test file
+autoheal analyze tests/login.spec.ts --no-fix # classify the errors, no model call
+```
+
+| Option | Effect |
+|---|---|
+| `--dry-run` | Show the first acceptable patch without writing it |
+| `--max-retries <n>` | Attempts per file, 1 to 10 (default 3) |
+| `--provider`, `--model` | Override the configured model for this run |
+| `--json` | Also write a report to `outputDir` |
+| `-c, --config <path>` | Use another config file |
+| `-v, --verbose` | Print each step |
+
+## Configure
+
+`.autohealrc.json`:
+
+```json
+{
+  "llm": { "provider": "anthropic", "model": "claude-sonnet-5-6" },
+  "playwright": { "configPath": "./playwright.config.ts", "timeout": 30000 },
+  "heal": { "maxRetries": 3, "commitOnSuccess": false }
+}
+```
+
+| Key | Default | Notes |
+|---|---|---|
+| `llm.provider` | required | `openai`, `anthropic` or `ollama` |
+| `llm.model` | required | Any model name the provider accepts |
+| `llm.baseUrl` | provider default | For OpenAI and Ollama |
+| `llm.maxTokens` | `4096` | |
+| `llm.temperature` | not sent | OpenAI and Ollama only |
+| `playwright.configPath` | `./playwright.config.ts` | Ignored if the file does not exist |
+| `playwright.timeout` | `30000` | Per test, in milliseconds |
+| `heal.maxRetries` | `3` | |
+| `heal.commitOnSuccess` | `false` | Commits the healed file only, never other staged changes |
+| `heal.backupOriginal` | `true` | Keeps a `.autoheal.bak` copy while running, in case the process is killed |
+| `dom.maxDepth`, `dom.maxNodes` | `8`, `500` | Limits for the page sent to the model |
+
+API keys are read from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
+
+## What is sent to the model
+
+The test file, the error, Playwright's snapshot of the page at the moment of failure, and a trimmed copy of the first page the test opens. Do not use a hosted model on pages with data you cannot share. Ollama keeps everything on your machine.
+
+## Known limits
+
+- The snapshot from the moment of failure has roles and text but no ids or test ids. Those come from loading the test's first `page.goto` address separately, so on later pages behind a login the model sees less.
+- I have not measured how often each model finds a correct fix. The test suite uses prepared answers in place of a model, and checks what AutoHeal does with good and bad ones.
+
+## Development
+
+```bash
+npx playwright install chromium
+npm test
 npm run lint
 ```
 
-**Project structure:** See [ARCHITECTURE.md](./ARCHITECTURE.md) for a full explanation of how the components fit together.
+The tests in `tests/e2e` start the real Playwright CLI against a small login page. [ARCHITECTURE.md](./ARCHITECTURE.md) describes the code.
 
----
-
-## License
-
-MIT. See [LICENSE](./LICENSE) for details.
+MIT license.
