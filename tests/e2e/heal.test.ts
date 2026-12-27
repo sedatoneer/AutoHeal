@@ -11,6 +11,9 @@ import type { AutoHealConfig } from "../../src/types";
 // These tests run the real Playwright CLI against a real page. Only the model
 // is replaced, by a provider that returns prepared answers.
 
+// Long enough for a browser to start on a slow CI machine.
+const TIMEOUT = process.env.CI ? 10_000 : 3000;
+
 const PAGE = `<!doctype html><title>Login</title>
 <label>Email <input id="email-input"></label>
 <button data-testid="sign-in" onclick="document.querySelector('#msg').hidden = false">Sign in</button>
@@ -60,7 +63,7 @@ function scripted(...answers: Array<[oldCode: string, newCode: string, filePath?
 function config(dir: string, heal: Partial<AutoHealConfig["heal"]> = {}): AutoHealConfig {
   return {
     llm: { provider: "ollama", model: "unused", maxTokens: 1024 },
-    playwright: { configPath: path.join(dir, "playwright.config.ts"), timeout: 3000, retries: 0 },
+    playwright: { configPath: path.join(dir, "playwright.config.ts"), timeout: TIMEOUT, retries: 0 },
     heal: { maxRetries: 2, commitOnSuccess: false, backupOriginal: true, dryRun: false, ...heal },
     dom: { maxDepth: 8, maxNodes: 500, includeStyles: false, includeHidden: false },
     reporters: [],
@@ -190,7 +193,7 @@ describe.concurrent("healTestFile", () => {
 describe("findFailingTestFiles", () => {
   it("finds a failing test inside a describe block", async ({ dir }) => {
     const testFile = path.join(dir, "login.spec.ts");
-    await fs.writeFile(testFile, spec(dir, "#email-input", "login-btn").replace("await page.goto", "test.setTimeout(1500); await page.goto"));
+    await fs.writeFile(testFile, spec(dir, "#email-input", "login-btn").replace("await page.goto", `test.setTimeout(${TIMEOUT}); await page.goto`));
     await fs.writeFile(path.join(dir, "ok.spec.ts"), 'import { test } from "@playwright/test";\ntest("ok", () => {});\n');
 
     expect(await findFailingTestFiles(dir)).toEqual([testFile]);
