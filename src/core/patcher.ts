@@ -1,176 +1,97 @@
-import { Project, SyntaxKind, type SourceFile } from "ts-morph";
+import { Project } from "ts-morph";
 import path from "path";
+import { createPatch } from "diff";
 import type { FileChange, FixSuggestion } from "../types";
 import { PatchError } from "../types/errors";
-import { readFile, writeFile } from "../utils/fs";
-import { createPatch } from "diff";
 
-export async function applyFix(
-  suggestion: FixSuggestion,
-  dryRun: boolean = false
-): Promise<string> {
-  const allDiffs: string[] = [];
-
-  for (const change of suggestion.changes) {
-    const diff = await applyFileChange(change, dryRun);
-    allDiffs.push(diff);
-  }
-
-  return allDiffs.join("\n");
+export interface PatchResult {
+  code: string;
+  diff: string;
 }
 
-async function applyFileChange(
-  change: FileChange,
-  dryRun: boolean
-): Promise<string> {
-  const originalContent = await readFile(change.filePath);
+/**
+ * Applies the suggested changes to the test source in memory. Nothing is
+ * written here, so a rejected patch never reaches the disk.
+ */
+export function patchSource(
+  source: string,
+  suggestion: FixSuggestion,
+  testFilePath: string
+): PatchResult {
+  let code = source;
 
-  const isTypeScript = /\.(ts|tsx)$/.test(change.filePath);
-
-  let patchedContent: string;
-
-  if (isTypeScript && change.oldCode && change.newCode) {
-    try {
-      patchedContent = applyASTChange(originalContent, change, change.filePath);
-    } catch {
-      patchedContent = applyTextChange(originalContent, change);
+  for (const change of suggestion.changes) {
+    if (path.resolve(change.filePath) !== path.resolve(testFilePath)) {
+      throw new PatchError(
+        `Refusing to edit ${change.filePath}: only the failing test file may change.`,
+        change.filePath
+      );
     }
-  } else {
-    patchedContent = applyTextChange(originalContent, change);
+    code = replaceExact(code, change);
   }
 
-  if (patchedContent === originalContent) {
+  if (code === source) {
+    throw new PatchError("The suggested change does not alter the file.", testFilePath);
+  }
+
+  return { code, diff: createPatch(path.basename(testFilePath), source, code) };
+}
+
+function replaceExact(source: string, change: FileChange): string {
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  const normalize = (text: string): string => text.trim().replace(/\r?\n/g, eol);
+
+  const oldCode = normalize(change.oldCode);
+  const first = source.indexOf(oldCode);
+
+  if (oldCode === "" || first === -1) {
+    throw new PatchError("oldCode was not found in the test file.", change.filePath);
+  }
+
+  const start = pickOccurrence(source, oldCode, first, change);
+  return (
+    source.slice(0, start) +
+    normalize(change.newCode) +
+    source.slice(start + oldCode.length)
+  );
+}
+
+/** When oldCode appears more than once, the line number has to settle it. */
+function pickOccurrence(
+  source: string,
+  oldCode: string,
+  first: number,
+  change: FileChange
+): number {
+  const occurrences = [first];
+  let next = source.indexOf(oldCode, first + oldCode.length);
+  while (next !== -1) {
+    occurrences.push(next);
+    next = source.indexOf(oldCode, next + oldCode.length);
+  }
+  if (occurrences.length === 1) return first;
+
+  const match = occurrences.find(
+    (index) => source.slice(0, index).split("\n").length === change.lineStart
+  );
+  if (match === undefined) {
     throw new PatchError(
-      `Change produced no difference in file. Old code may not match.`,
+      `oldCode matches ${occurrences.length} places and lineStart does not pick one.`,
       change.filePath
     );
   }
-
-  const diff = createPatch(
-    path.basename(change.filePath),
-    originalContent,
-    patchedContent
-  );
-
-  if (!dryRun) {
-    await writeFile(change.filePath, patchedContent);
-  }
-
-  return diff;
+  return match;
 }
 
-function applyASTChange(
-  source: string,
-  change: FileChange,
-  filePath: string
-): string {
-  const project = new Project({ useInMemoryFileSystem: true });
-  const sourceFile = project.createSourceFile(
-    path.basename(filePath),
-    source
-  );
-
-  const replaced = replaceInSourceFile(sourceFile, change.oldCode, change.newCode);
-
-  if (!replaced) {
-    throw new PatchError(
-      "Could not locate the target code in AST",
-      filePath
-    );
-  }
-
-  return sourceFile.getFullText();
-}
-
-function replaceInSourceFile(
-  sourceFile: SourceFile,
-  oldCode: string,
-  newCode: string
-): boolean {
-  const text = sourceFile.getFullText();
-  const index = text.indexOf(oldCode.trim());
-
-  if (index === -1) return false;
-
-  const start = index;
-  const end = start + oldCode.trim().length;
-
-  sourceFile.replaceText([start, end], newCode.trim());
-  return true;
-}
-
-function applyTextChange(source: string, change: FileChange): string {
-  const oldTrimmed = change.oldCode.trim();
-
-  if (source.includes(oldTrimmed)) {
-    return source.replace(oldTrimmed, change.newCode.trim());
-  }
-
-  if (change.lineStart > 0 && change.lineEnd > 0) {
-    const lines = source.split("\n");
-    const startIdx = change.lineStart - 1;
-    const endIdx = change.lineEnd;
-
-    const before = lines.slice(0, startIdx);
-    const after = lines.slice(endIdx);
-    const newLines = change.newCode.split("\n");
-
-    return [...before, ...newLines, ...after].join("\n");
-  }
-
-  return source;
-}
-
-export function validateSyntax(filePath: string, content: string): boolean {
-  if (!/\.(ts|tsx)$/.test(filePath)) return true;
-
-  try {
-    const project = new Project({ useInMemoryFileSystem: true });
-    const sourceFile = project.createSourceFile(
-      path.basename(filePath),
-      content
-    );
-
-    const diagnostics = sourceFile.getPreEmitDiagnostics();
-    return diagnostics.length === 0;
-  } catch {
-    return false;
-  }
-}
-
-export async function extractCodeContext(
-  filePath: string,
-  lineStart: number,
-  lineEnd: number,
-  contextLines: number = 5
-): Promise<string> {
-  const content = await readFile(filePath);
-  const lines = content.split("\n");
-
-  const from = Math.max(0, lineStart - contextLines - 1);
-  const to = Math.min(lines.length, lineEnd + contextLines);
-
-  return lines
-    .slice(from, to)
-    .map((line, i) => `${from + i + 1}: ${line}`)
-    .join("\n");
-}
-
-export function findSelectorUsages(
-  source: string,
-  selector: string
-): Array<{ line: number; code: string }> {
-  const lines = source.split("\n");
-  const results: Array<{ line: number; code: string }> = [];
-
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(escaped);
-
-  lines.forEach((line, index) => {
-    if (pattern.test(line)) {
-      results.push({ line: index + 1, code: line.trim() });
-    }
+/**
+ * Checks syntax only. A full type check would need the project's node_modules
+ * and would reject every file that imports @playwright/test.
+ */
+export function hasValidSyntax(filePath: string, content: string): boolean {
+  const project = new Project({
+    useInMemoryFileSystem: true,
+    compilerOptions: { allowJs: true },
   });
-
-  return results;
+  const sourceFile = project.createSourceFile(path.basename(filePath), content);
+  return project.getProgram().getSyntacticDiagnostics(sourceFile).length === 0;
 }

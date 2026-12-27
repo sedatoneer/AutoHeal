@@ -33,7 +33,7 @@ export class OpenAIProvider implements ILLMProvider {
       const response = await this.client.chat.completions.create({
         model: this.modelName,
         temperature: options?.temperature ?? this.config.temperature,
-        max_tokens: options?.maxTokens ?? this.config.maxTokens,
+        max_completion_tokens: options?.maxTokens ?? this.config.maxTokens,
         messages: [
           ...(options?.systemPrompt
             ? [{ role: "system" as const, content: options.systemPrompt }]

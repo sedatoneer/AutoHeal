@@ -8,7 +8,7 @@ const LLMConfigSchema = z.object({
   apiKey: z.string().optional(),
   baseUrl: z.string().url().optional(),
   maxTokens: z.number().int().min(256).max(32768).default(4096),
-  temperature: z.number().min(0).max(2).default(0.2),
+  temperature: z.number().min(0).max(2).optional(),
 });
 
 const PlaywrightConfigSchema = z.object({
@@ -19,7 +19,7 @@ const PlaywrightConfigSchema = z.object({
 
 const HealConfigSchema = z.object({
   maxRetries: z.number().int().min(1).max(10).default(3),
-  commitOnSuccess: z.boolean().default(true),
+  commitOnSuccess: z.boolean().default(false),
   backupOriginal: z.boolean().default(true),
   dryRun: z.boolean().default(false),
 });
@@ -33,9 +33,9 @@ const DOMConfigSchema = z.object({
 
 export const AutoHealConfigSchema = z.object({
   llm: LLMConfigSchema,
-  playwright: PlaywrightConfigSchema.default({}),
-  heal: HealConfigSchema.default({}),
-  dom: DOMConfigSchema.default({}),
+  playwright: PlaywrightConfigSchema.prefault({}),
+  heal: HealConfigSchema.prefault({}),
+  dom: DOMConfigSchema.prefault({}),
   reporters: z.array(z.enum(["terminal", "json"])).default(["terminal"]),
   outputDir: z.string().default(".autoheal-cache"),
 });

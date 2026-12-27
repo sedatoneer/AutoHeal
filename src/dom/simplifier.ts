@@ -32,13 +32,6 @@ const MEANINGFUL_ATTRS = [
   "method",
 ];
 
-interface ParsedNode {
-  tag: string;
-  attrs: Record<string, string>;
-  text?: string;
-  children: ParsedNode[];
-}
-
 export function simplifyDOM(
   html: string,
   maxDepth: number = 8,

@@ -1,221 +1,234 @@
+import fs from "fs/promises";
 import path from "path";
 import type {
   AutoHealConfig,
+  FixSuggestion,
   HealContext,
   HealResult,
   PreviousFix,
   TestRunResult,
 } from "../types";
 import { runTestFile } from "./runner";
-import { applyFix, validateSyntax } from "./patcher";
-import { captureFromPage } from "../dom/capture";
-import { createLLMProvider } from "../llm/provider";
-import { buildHealPrompt } from "../llm/prompts";
+import { hasValidSyntax, patchSource } from "./patcher";
+import { findPolicyViolation } from "./policy";
+import { captureDOMSnapshot } from "../dom/capture";
+import { findPageUrl } from "../dom/page-url";
+import { createLLMProvider, type ILLMProvider } from "../llm/provider";
+import { SYSTEM_PROMPT, buildHealPrompt } from "../llm/prompts";
 import { parseFixSuggestion } from "../llm/parser";
-import { readFile, backupFile, restoreBackup, removeBackup } from "../utils/fs";
-import {
-  isGitRepo,
-  stageFile,
-  commitChanges,
-  getRepoRoot,
-} from "../utils/git";
+import { backupFile, readFile, removeBackup, writeFile } from "../utils/fs";
+import { commitFile, getRepoRoot, isGitRepo } from "../utils/git";
 import { logger } from "../utils/logger";
-import { chromium } from "@playwright/test";
-import { AutoHealError } from "../types/errors";
+import { AutoHealError, ParseError, PatchError } from "../types/errors";
 
+export interface HealOptions {
+  onProgress?: (message: string) => void;
+  /** Overrides the provider from the config. */
+  provider?: ILLMProvider;
+}
+
+/**
+ * Runs the test, asks the model for a patch, applies it and runs the test
+ * again. Patches build on each other, because a test with two broken selectors
+ * only reveals the second one after the first is fixed. If no attempt makes the
+ * test pass, the original file is put back.
+ */
 export async function healTestFile(
   filePath: string,
   config: AutoHealConfig,
-  onProgress?: (message: string) => void
+  options: HealOptions = {}
 ): Promise<HealResult> {
   const start = Date.now();
-  const absolutePath = path.resolve(filePath);
-  const previousFixes: PreviousFix[] = [];
-
-  const report = (msg: string): void => {
-    logger.debug(msg);
-    onProgress?.(msg);
+  const testFile = path.resolve(filePath);
+  const report = (message: string): void => {
+    logger.debug(message);
+    options.onProgress?.(message);
   };
+  const run = (): Promise<TestRunResult> =>
+    runTestFile(testFile, {
+      configPath: config.playwright.configPath,
+      timeout: config.playwright.timeout,
+    });
 
-  report(`Starting heal for: ${absolutePath}`);
-
-  let backupPath: string | undefined;
-  if (config.heal.backupOriginal) {
-    backupPath = await backupFile(absolutePath);
-    report(`Backup created at: ${backupPath}`);
+  report("Running the test...");
+  let lastRun = await run();
+  if (lastRun.passed) {
+    report("Test already passes.");
+    return { success: true, filePath: testFile, attempts: 0, totalDuration: Date.now() - start };
   }
+
+  assertFixableByEditing(lastRun);
+
+  const provider = options.provider ?? createLLMProvider(config.llm);
+  const original = await readFile(testFile);
+  const history: PreviousFix[] = [];
+  let healed = false;
+
+  if (config.heal.backupOriginal && !config.heal.dryRun) await backupFile(testFile);
 
   try {
     for (let attempt = 1; attempt <= config.heal.maxRetries; attempt++) {
-      report(`Attempt ${attempt} of ${config.heal.maxRetries}`);
+      report(`Attempt ${attempt} of ${config.heal.maxRetries}: asking ${provider.modelName}`);
 
-      const runResult = await runTestFile(absolutePath, {
-        configPath: config.playwright.configPath,
-        timeout: config.playwright.timeout,
+      const current = await readFile(testFile);
+      const context = await buildContext(testFile, current, lastRun, history, config);
+      const answer = await provider.complete(buildHealPrompt(context), {
+        systemPrompt: SYSTEM_PROMPT,
       });
 
-      if (runResult.passed) {
-        if (attempt > 1) {
-          report("Test passed after previous fix was applied.");
+      const outcome = evaluateAnswer(answer, current, testFile);
+      if ("rejected" in outcome) {
+        report(`Patch rejected: ${outcome.rejected}`);
+        history.push({ attempt, suggestion: outcome.suggestion, result: outcome.rejected });
+        continue;
+      }
 
-          const duration = Date.now() - start;
-          let committed = false;
-          let commitHash: string | undefined;
-
-          if (config.heal.commitOnSuccess && !config.heal.dryRun) {
-            const result = await tryCommitFix(absolutePath, attempt);
-            committed = result.committed;
-            commitHash = result.hash;
-          }
-
-          if (backupPath) await removeBackup(absolutePath);
-
-          return {
-            success: true,
-            filePath: absolutePath,
-            attempts: attempt - 1,
-            finalFix: previousFixes[previousFixes.length - 1]?.suggestion,
-            committed,
-            commitHash,
-            totalDuration: duration,
-          };
-        }
-
-        report("Test already passes. No healing needed.");
-        if (backupPath) await removeBackup(absolutePath);
-
+      if (config.heal.dryRun) {
+        report("Dry run: the patch was not written.");
         return {
-          success: true,
-          filePath: absolutePath,
-          attempts: 0,
+          success: false,
+          filePath: testFile,
+          attempts: attempt,
+          finalFix: outcome.suggestion,
+          appliedDiff: outcome.diff,
           totalDuration: Date.now() - start,
         };
       }
 
-      const primaryError = runResult.errors[0];
-      if (!primaryError) {
-        throw new AutoHealError("Test failed but no errors were captured.");
+      await writeFile(testFile, outcome.code);
+      report("Patch applied, running the test again...");
+      lastRun = await run();
+
+      if (lastRun.passed) {
+        healed = true;
+        const commitHash = config.heal.commitOnSuccess
+          ? await tryCommit(testFile, attempt)
+          : undefined;
+
+        return {
+          success: true,
+          filePath: testFile,
+          attempts: attempt,
+          finalFix: outcome.suggestion,
+          appliedDiff: outcome.diff,
+          committed: commitHash !== undefined,
+          commitHash,
+          totalDuration: Date.now() - start,
+        };
       }
 
-      report(`Captured error: ${primaryError.type} — ${primaryError.message.slice(0, 80)}`);
-
-      const domSnapshot = await captureDOM(runResult, config);
-      const testCode = await readFile(absolutePath);
-
-      const context: HealContext = {
-        testFilePath: absolutePath,
-        testCode,
-        error: primaryError,
-        domSnapshot,
-        previousFixes,
-      };
-
-      report("Sending context to LLM for fix suggestion...");
-      const provider = createLLMProvider(config.llm);
-      const prompt = buildHealPrompt(context);
-      const rawResponse = await provider.complete(prompt);
-
-      report("Parsing LLM response...");
-      const suggestion = parseFixSuggestion(rawResponse, absolutePath);
-
-      if (!suggestion || suggestion.changes.length === 0) {
-        report("LLM returned no actionable changes.");
-        previousFixes.push({ attempt, suggestion: suggestion ?? { explanation: "No fix", changes: [], confidence: 0 }, result: "failed" });
-        continue;
-      }
-
-      report(`Applying fix: ${suggestion.explanation.slice(0, 100)}`);
-
-      if (!config.heal.dryRun) {
-        const appliedDiff = await applyFix(suggestion, false);
-        const updatedCode = await readFile(absolutePath);
-        const syntaxOk = validateSyntax(absolutePath, updatedCode);
-
-        if (!syntaxOk) {
-          report("Applied fix introduced syntax errors. Reverting...");
-          if (backupPath) await restoreBackup(absolutePath);
-          previousFixes.push({ attempt, suggestion, result: "failed" });
-          continue;
-        }
-
-        previousFixes.push({ attempt, suggestion, result: "failed" });
-        report("Fix applied. Re-running test to verify...");
-      } else {
-        report("[dry-run] Would apply fix but skipping actual write.");
-        previousFixes.push({ attempt, suggestion, result: "failed" });
-      }
+      history.push({
+        attempt,
+        suggestion: outcome.suggestion,
+        result: "applied, but the test still fails",
+      });
     }
 
-    report(`Exhausted ${config.heal.maxRetries} attempts without success.`);
-    if (backupPath) await restoreBackup(absolutePath);
-
+    report(`No passing fix after ${config.heal.maxRetries} attempts.`);
     return {
       success: false,
-      filePath: absolutePath,
+      filePath: testFile,
       attempts: config.heal.maxRetries,
       totalDuration: Date.now() - start,
     };
-  } catch (err) {
-    if (backupPath) {
-      await restoreBackup(absolutePath).catch(() => undefined);
+  } finally {
+    if (!config.heal.dryRun) {
+      if (!healed) await fs.writeFile(testFile, original, "utf-8");
+      await removeBackup(testFile);
+    }
+  }
+}
+
+/** Some failures have nothing to do with the test code, so no patch can help. */
+function assertFixableByEditing(run: TestRunResult): void {
+  const output = `${run.stdout}\n${run.stderr}`;
+
+  if (output.includes("Executable doesn't exist")) {
+    throw new AutoHealError("Playwright's browser is missing. Run `npx playwright install` first.");
+  }
+  if (/ERR_CONNECTION_REFUSED|ECONNREFUSED/.test(output)) {
+    throw new AutoHealError("The page refused the connection. Is the app running?");
+  }
+}
+
+type Outcome =
+  | { suggestion: FixSuggestion; code: string; diff: string }
+  | { suggestion: FixSuggestion; rejected: string };
+
+/** Decides whether the model's answer may be written to disk. */
+function evaluateAnswer(answer: string, source: string, testFile: string): Outcome {
+  let suggestion: FixSuggestion = { explanation: "", changes: [], confidence: 0 };
+
+  try {
+    suggestion = parseFixSuggestion(answer, testFile);
+    if (suggestion.changes.length === 0) {
+      return { suggestion, rejected: "the model proposed no change" };
     }
 
+    const { code, diff } = patchSource(source, suggestion, testFile);
+    if (!hasValidSyntax(testFile, code)) {
+      return { suggestion, rejected: "the patch breaks the file's syntax" };
+    }
+
+    const violation = findPolicyViolation(testFile, source, code);
+    return violation ? { suggestion, rejected: violation } : { suggestion, code, diff };
+  } catch (err) {
+    if (err instanceof PatchError || err instanceof ParseError) {
+      return { suggestion, rejected: err.message };
+    }
     throw err;
   }
 }
 
-async function captureDOM(
-  runResult: TestRunResult,
+async function buildContext(
+  testFilePath: string,
+  testCode: string,
+  run: TestRunResult,
+  previousFixes: PreviousFix[],
+  config: AutoHealConfig
+): Promise<HealContext> {
+  const error = run.errors.find((e) => e.type !== "unknown") ?? run.errors[0];
+  if (!error) throw new AutoHealError("The test failed but no error could be read.");
+
+  return {
+    testFilePath,
+    testCode,
+    error,
+    failureSnapshot: run.failureSnapshot,
+    domSnapshot: await captureInitialPage(testCode, config),
+    previousFixes,
+  };
+}
+
+/**
+ * The failure snapshot has roles and names but no ids, classes or test ids, so
+ * the page is also loaded separately to collect attributes.
+ */
+async function captureInitialPage(
+  testCode: string,
   config: AutoHealConfig
 ): Promise<HealContext["domSnapshot"]> {
+  const url = await findPageUrl(testCode, config.playwright.configPath);
+  if (!url) return undefined;
+
   try {
-    const browser = await chromium.launch({ headless: true });
-    const context = await browser.newContext();
-    const page = await context.newPage();
-
-    const urlMatch = runResult.stdout.match(/https?:\/\/[^\s'"]+/);
-    if (urlMatch) {
-      await page.goto(urlMatch[0], {
-        timeout: config.playwright.timeout,
-        waitUntil: "domcontentloaded",
-      });
-    }
-
-    const { captureFromPage: capture } = await import("../dom/capture");
-    const snapshot = await capture(page);
-    await browser.close();
-    return snapshot;
-  } catch {
-    return {
-      url: "",
-      title: "",
-      html: "",
-      simplified: "DOM capture unavailable — server may not be running.",
-      interactiveElements: [],
-      timestamp: Date.now(),
-    };
+    return await captureDOMSnapshot(url, config.dom, config.playwright.timeout);
+  } catch (err) {
+    logger.debug(`DOM capture skipped: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
   }
 }
 
-async function tryCommitFix(
-  filePath: string,
-  attempt: number
-): Promise<{ committed: boolean; hash?: string }> {
+async function tryCommit(testFile: string, attempts: number): Promise<string | undefined> {
   try {
-    const dir = path.dirname(filePath);
-    const isRepo = await isGitRepo(dir);
+    const dir = path.dirname(testFile);
+    if (!(await isGitRepo(dir))) return undefined;
 
-    if (!isRepo) return { committed: false };
-
-    const repoRoot = await getRepoRoot(dir);
-    await stageFile(filePath);
-
-    const fileName = path.basename(filePath);
-    const message = `fix(tests): auto-heal ${fileName} after ${attempt} attempt${attempt > 1 ? "s" : ""}`;
-
-    const hash = await commitChanges(message, repoRoot);
-    return { committed: true, hash };
-  } catch {
-    return { committed: false };
+    const name = path.basename(testFile);
+    const suffix = attempts === 1 ? "1 attempt" : `${attempts} attempts`;
+    return await commitFile(testFile, `fix(tests): heal ${name} after ${suffix}`, await getRepoRoot(dir));
+  } catch (err) {
+    logger.warn(`Commit failed: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
   }
 }

@@ -1,4 +1,4 @@
-import type { HealContext } from "../types";
+import type { HealContext, InteractiveElement } from "../types";
 import { truncateForLLM } from "../dom/simplifier";
 
 export const SYSTEM_PROMPT = `You are an expert Playwright test engineer specializing in debugging and fixing broken E2E tests.
@@ -24,33 +24,35 @@ You MUST respond in the following JSON format — nothing else, no markdown fenc
 Rules:
 - oldCode must be an exact substring of the provided test code
 - Prefer updating selectors using getByRole, getByLabel, getByText, or data-testid attributes
-- Do not change test logic or assertions unless the assertion itself is wrong
+- Do not change test logic. Patches that remove a test or an assertion, or that add skip, fixme, fail or only, are rejected
+- If oldCode appears more than once, lineStart must be the line where the right one begins
 - Make the minimal change necessary to fix the test
 - confidence should be a float between 0 and 1 reflecting how certain you are
 - If you cannot determine a fix, return changes as an empty array with explanation`;
 
 export function buildHealPrompt(context: HealContext): string {
-  const { testFilePath, testCode, error, domSnapshot, previousFixes } = context;
+  const { testFilePath, testCode, error, failureSnapshot, domSnapshot, previousFixes } =
+    context;
 
-  const domSection = domSnapshot.simplified
-    ? `\n\nCURRENT PAGE DOM (simplified):\n${truncateForLLM(domSnapshot.simplified, 4000)}`
+  const failureSection = failureSnapshot
+    ? `\n\nPAGE WHEN THE TEST FAILED:\n${truncateForLLM(failureSnapshot, 6000)}`
+    : "";
+
+  const domSection = domSnapshot?.simplified
+    ? `\n\nPAGE ON FIRST LOAD (simplified DOM):\n${truncateForLLM(domSnapshot.simplified, 4000)}`
     : "";
 
   const interactiveSection =
-    domSnapshot.interactiveElements.length > 0
+    domSnapshot && domSnapshot.interactiveElements.length > 0
       ? `\n\nINTERACTIVE ELEMENTS ON PAGE:\n${formatInteractiveElements(domSnapshot.interactiveElements)}`
       : "";
 
   const previousSection =
     previousFixes.length > 0
-      ? `\n\nPREVIOUS FIX ATTEMPTS (all failed):\n${formatPreviousFixes(previousFixes)}`
+      ? `\n\nPREVIOUS ATTEMPTS:\n${formatPreviousFixes(previousFixes)}`
       : "";
 
-  return `${SYSTEM_PROMPT}
-
----
-
-TEST FILE: ${testFilePath}
+  return `TEST FILE: ${testFilePath}
 
 TEST CODE:
 \`\`\`typescript
@@ -65,7 +67,7 @@ ${error.selector ? `Failed Selector: ${error.selector}` : ""}
 
 FULL STACK TRACE:
 ${truncateForLLM(error.stack, 2000)}
-${domSection}${interactiveSection}${previousSection}
+${failureSection}${domSection}${interactiveSection}${previousSection}
 
 Analyze the failure and provide a JSON fix following the format defined above.`;
 }
@@ -75,11 +77,7 @@ export function buildAnalysisPrompt(
   testFilePath: string,
   errorOutput: string
 ): string {
-  return `${SYSTEM_PROMPT}
-
----
-
-TEST FILE: ${testFilePath}
+  return `TEST FILE: ${testFilePath}
 
 TEST CODE:
 \`\`\`typescript
@@ -93,7 +91,7 @@ Analyze all errors in this test file and provide a single unified fix that addre
 }
 
 function formatInteractiveElements(
-  elements: HealContext["domSnapshot"]["interactiveElements"]
+  elements: InteractiveElement[]
 ): string {
   return elements
     .slice(0, 30)

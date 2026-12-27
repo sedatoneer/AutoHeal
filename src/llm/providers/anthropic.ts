@@ -30,17 +30,18 @@ export class AnthropicProvider implements ILLMProvider {
       const response = await this.client.messages.create({
         model: this.modelName,
         max_tokens: options?.maxTokens ?? this.config.maxTokens,
-        temperature: options?.temperature ?? this.config.temperature,
         system: options?.systemPrompt,
         messages: [{ role: "user", content: userPrompt }],
       });
 
-      const block = response.content[0];
-      if (!block || block.type !== "text") {
-        throw new LLMError("Anthropic returned a non-text response", "anthropic");
+      const text = response.content
+        .map((block) => (block.type === "text" ? block.text : ""))
+        .join("");
+      if (!text) {
+        throw new LLMError("Anthropic returned no text", "anthropic");
       }
 
-      return block.text;
+      return text;
     } catch (err) {
       if (err instanceof LLMError) throw err;
 

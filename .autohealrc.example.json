@@ -2,9 +2,7 @@
   "llm": {
     "provider": "openai",
     "model": "gpt-4o",
-    "apiKey": "your-api-key-here",
-    "maxTokens": 4096,
-    "temperature": 0.2
+    "maxTokens": 4096
   },
   "playwright": {
     "configPath": "./playwright.config.ts",
@@ -13,7 +11,7 @@
   },
   "heal": {
     "maxRetries": 3,
-    "commitOnSuccess": true,
+    "commitOnSuccess": false,
     "backupOriginal": true,
     "dryRun": false
   },
@@ -23,6 +21,8 @@
     "includeStyles": false,
     "includeHidden": false
   },
-  "reporters": ["terminal"],
+  "reporters": [
+    "terminal"
+  ],
   "outputDir": ".autoheal-cache"
 }

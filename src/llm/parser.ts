@@ -16,7 +16,7 @@ interface RawFixResponse {
 export function parseFixSuggestion(
   rawResponse: string,
   defaultFilePath: string
-): FixSuggestion | null {
+): FixSuggestion {
   const json = extractJSON(rawResponse);
 
   if (!json) {
@@ -43,7 +43,7 @@ export function parseFixSuggestion(
   const changes: FileChange[] = (parsed.changes ?? [])
     .filter((c) => c.oldCode && c.newCode)
     .map((c) => ({
-      filePath: c.filePath ?? defaultFilePath,
+      filePath: c.filePath?.trim() ? c.filePath : defaultFilePath,
       oldCode: c.oldCode!,
       newCode: c.newCode!,
       lineStart: c.lineStart ?? 0,
@@ -71,34 +71,4 @@ function extractJSON(text: string): string | null {
   }
 
   return null;
-}
-
-export function validateFixSuggestion(
-  suggestion: FixSuggestion,
-  sourceCode: string
-): { valid: boolean; issues: string[] } {
-  const issues: string[] = [];
-
-  for (const change of suggestion.changes) {
-    if (!change.oldCode.trim()) {
-      issues.push("A change has an empty oldCode field");
-      continue;
-    }
-
-    if (!sourceCode.includes(change.oldCode.trim())) {
-      issues.push(
-        `oldCode not found in source: "${change.oldCode.slice(0, 60)}..."`
-      );
-    }
-
-    if (!change.newCode.trim()) {
-      issues.push("A change has an empty newCode field");
-    }
-
-    if (change.oldCode.trim() === change.newCode.trim()) {
-      issues.push("oldCode and newCode are identical — no change would occur");
-    }
-  }
-
-  return { valid: issues.length === 0, issues };
 }

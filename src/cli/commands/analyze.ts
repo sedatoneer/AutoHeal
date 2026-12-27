@@ -4,7 +4,7 @@ import { loadConfig } from "../../config/loader";
 import { runTestFile } from "../../core/runner";
 import { buildAnalysisResult } from "../../core/analyzer";
 import { createLLMProvider } from "../../llm/provider";
-import { buildAnalysisPrompt } from "../../llm/prompts";
+import { SYSTEM_PROMPT, buildAnalysisPrompt } from "../../llm/prompts";
 import { parseFixSuggestion } from "../../llm/parser";
 import { readFile } from "../../utils/fs";
 import { TerminalReporter } from "../../reporters/terminal";
@@ -13,7 +13,7 @@ import { logger } from "../../utils/logger";
 
 interface AnalyzeOptions {
   config?: string;
-  noFix?: boolean;
+  fix?: boolean;
   json?: boolean;
   verbose?: boolean;
 }
@@ -60,19 +60,19 @@ export function registerAnalyzeCommand(program: Command): void {
         const combined = runResult.stdout + "\n" + runResult.stderr;
         const analysis = buildAnalysisResult(absolutePath, combined);
 
-        if (!options.noFix && analysis.errors.length > 0) {
+        if (options.fix !== false && analysis.errors.length > 0) {
           terminal.updateSpinner("Requesting fix suggestion from LLM...");
 
           try {
             const testCode = await readFile(absolutePath);
             const provider = createLLMProvider(config.llm);
             const prompt = buildAnalysisPrompt(testCode, absolutePath, combined);
-            const rawResponse = await provider.complete(prompt);
+            const rawResponse = await provider.complete(prompt, {
+              systemPrompt: SYSTEM_PROMPT,
+            });
             const suggestion = parseFixSuggestion(rawResponse, absolutePath);
 
-            if (suggestion) {
-              analysis.suggestedFixes = [suggestion];
-            }
+            analysis.suggestedFixes = [suggestion];
           } catch (err) {
             terminal.warn(
               `LLM suggestion failed: ${err instanceof Error ? err.message : String(err)}`

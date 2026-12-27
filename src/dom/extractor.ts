@@ -95,7 +95,7 @@ export async function extractInteractiveElements(
         placeholder: input.placeholder || undefined,
         name: input.name || undefined,
         href: (el as HTMLAnchorElement).href || undefined,
-        ariaLabel: el.getAttribute("aria-label") || undefined,
+        ariaLabel: el.getAttribute("aria-label") ?? undefined,
         testId:
           el.getAttribute("data-testid") ??
           el.getAttribute("data-cy") ??

@@ -27,17 +27,15 @@ export async function hasUncommittedChanges(dir: string): Promise<boolean> {
   return output.length > 0;
 }
 
-export async function stageFile(filePath: string): Promise<void> {
-  const dir = path.dirname(filePath);
-  await git(["add", filePath], dir);
-}
-
-export async function commitChanges(
+/** Commits one file and leaves anything else the user has staged alone. */
+export async function commitFile(
+  filePath: string,
   message: string,
-  dir: string
+  repoRoot: string
 ): Promise<string> {
-  await git(["commit", "-m", message], dir);
-  return git(["rev-parse", "HEAD"], dir);
+  await git(["add", "--", filePath], repoRoot);
+  await git(["commit", "-m", message, "--", filePath], repoRoot);
+  return git(["rev-parse", "HEAD"], repoRoot);
 }
 
 export async function getCurrentBranch(dir: string): Promise<string> {

@@ -13,7 +13,7 @@ export interface LLMConfig {
   apiKey?: string;
   baseUrl?: string;
   maxTokens: number;
-  temperature: number;
+  temperature?: number;
 }
 
 export interface PlaywrightConfig {
@@ -45,6 +45,8 @@ export interface TestRunResult {
   errors: TestError[];
   stdout: string;
   stderr: string;
+  /** Playwright's own page snapshot, taken when the test failed. */
+  failureSnapshot?: string;
   duration: number;
 }
 
@@ -100,14 +102,17 @@ export interface HealContext {
   testFilePath: string;
   testCode: string;
   error: TestError;
-  domSnapshot: DOMSnapshot;
+  failureSnapshot?: string;
+  /** The page as it looks on first load. */
+  domSnapshot?: DOMSnapshot;
   previousFixes: PreviousFix[];
 }
 
 export interface PreviousFix {
   attempt: number;
   suggestion: FixSuggestion;
-  result: "failed" | "passed";
+  /** Why this attempt did not work, in words the model can use. */
+  result: string;
 }
 
 export interface FixSuggestion {

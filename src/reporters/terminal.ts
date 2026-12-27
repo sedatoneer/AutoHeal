@@ -115,15 +115,19 @@ export class TerminalReporter {
           chalk.dim("Committed: ") + chalk.white(result.commitHash?.slice(0, 8) ?? "")
         );
       }
+    } else if (result.appliedDiff) {
+      console.log(chalk.bold.yellow("Dry run: proposed patch, nothing was written"));
     } else {
       console.log(
         chalk.bold.red("Healing failed") +
         chalk.dim(` after ${result.attempts} attempt${result.attempts !== 1 ? "s" : ""}`)
       );
       console.log(
-        chalk.dim("The original file has been restored from backup.")
+        chalk.dim("The original file has been restored.")
       );
     }
+
+    if (result.appliedDiff) this.reportDiff(result.appliedDiff);
 
     const seconds = (result.totalDuration / 1000).toFixed(1);
     console.log(chalk.dim(`Duration: ${seconds}s`));

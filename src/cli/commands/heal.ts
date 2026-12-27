@@ -2,8 +2,7 @@ import path from "path";
 import type { Command } from "commander";
 import { loadConfig } from "../../config/loader";
 import { healTestFile } from "../../core/healer";
-import { runAllFailingTests } from "../../core/runner";
-import { findTestFiles } from "../../utils/fs";
+import { findFailingTestFiles } from "../../core/runner";
 import { TerminalReporter } from "../../reporters/terminal";
 import { JSONReporter } from "../../reporters/json";
 import type { HealResult } from "../../types";
@@ -12,7 +11,6 @@ import { logger } from "../../utils/logger";
 interface HealOptions {
   config?: string;
   all?: boolean;
-  watch?: boolean;
   dryRun?: boolean;
   maxRetries?: string;
   provider?: string;
@@ -27,7 +25,6 @@ export function registerHealCommand(program: Command): void {
     .description("Analyze and automatically fix a failing Playwright test")
     .option("-c, --config <path>", "Path to .autohealrc.json config file")
     .option("--all", "Heal all failing tests in the project")
-    .option("--watch", "Watch for file changes and heal on failure")
     .option("--dry-run", "Preview fixes without writing changes")
     .option("--max-retries <n>", "Maximum number of LLM attempts per test")
     .option("--provider <name>", "Override LLM provider (openai|anthropic|ollama)")
@@ -76,19 +73,14 @@ async function healSingle(
   terminal.reportHealStart(filePath);
   terminal.startSpinner("Running test to capture failures...");
 
-  let attempt = 0;
-
-  const result = await healTestFile(filePath, config, (message) => {
-    if (message.startsWith("Attempt")) {
-      attempt++;
-      terminal.updateSpinner(`${message}`);
-    } else {
-      terminal.updateSpinner(message);
-    }
+  const result = await healTestFile(filePath, config, {
+    onProgress: (message) => terminal.updateSpinner(message),
   });
 
   if (result.success) {
     terminal.succeedSpinner("Test healed successfully");
+  } else if (result.appliedDiff) {
+    terminal.succeedSpinner("Found a patch");
   } else {
     terminal.failSpinner("Could not heal test");
   }
@@ -100,7 +92,7 @@ async function healSingle(
     console.log(`JSON report: ${reportPath}`);
   }
 
-  process.exit(result.success ? 0 : 1);
+  process.exit(result.success || result.appliedDiff ? 0 : 1);
 }
 
 async function healAllFailing(
@@ -110,24 +102,22 @@ async function healAllFailing(
 ): Promise<void> {
   terminal.startSpinner("Discovering failing tests...");
 
-  const failingTests = await runAllFailingTests(process.cwd(), {
+  const failingFiles = await findFailingTestFiles(process.cwd(), {
     configPath: config.playwright.configPath,
   });
 
-  if (failingTests.length === 0) {
+  if (failingFiles.length === 0) {
     terminal.succeedSpinner("All tests are passing — nothing to heal.");
     return;
   }
 
-  terminal.updateSpinner(`Found ${failingTests.length} failing test(s). Starting heal...`);
+  terminal.updateSpinner(`Found ${failingFiles.length} failing file(s). Starting heal...`);
 
   const results: HealResult[] = [];
 
-  for (const test of failingTests) {
-    if (!test.filePath) continue;
-
-    terminal.updateSpinner(`Healing: ${path.basename(test.filePath)}`);
-    const result = await healTestFile(test.filePath, config);
+  for (const file of failingFiles) {
+    terminal.updateSpinner(`Healing: ${path.basename(file)}`);
+    const result = await healTestFile(file, config);
     results.push(result);
   }
 

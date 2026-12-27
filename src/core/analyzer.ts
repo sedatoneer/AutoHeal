@@ -72,6 +72,10 @@ export function parseTestErrors(output: string, filePath: string): TestError[] {
     });
   }
 
+  // Playwright's test header also matches; drop it when a real error was found.
+  const classified = errors.filter((error) => error.type !== "unknown");
+  if (classified.length > 0) return classified;
+
   if (errors.length === 0 && output.includes("Error")) {
     const lines = output.split("\n");
     const errorLine = lines.find(

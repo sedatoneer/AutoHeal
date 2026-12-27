@@ -136,7 +136,6 @@ export function createDefaultConfig(): Record<string, unknown> {
       provider: "openai",
       model: "gpt-4o",
       maxTokens: 4096,
-      temperature: 0.2,
     },
     playwright: {
       configPath: "./playwright.config.ts",
@@ -145,7 +144,7 @@ export function createDefaultConfig(): Record<string, unknown> {
     },
     heal: {
       maxRetries: 3,
-      commitOnSuccess: true,
+      commitOnSuccess: false,
       backupOriginal: true,
       dryRun: false,
     },
